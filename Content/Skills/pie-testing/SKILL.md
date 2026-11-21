@@ -322,7 +322,7 @@ Numbers and bools fill numeric and bool params; strings fill string, name and te
 references nested inside a struct, array or map argument are resolved by the engine's global object
 lookup, not confined to the PIE world**, so pass full PIE-world paths there. An object or class path
 that points into a map package the editor has not loaded is refused with `MAP_PATH_REFUSED` and is
-never loaded (a map loaded as an asset stays resident and makes the next `load_level` fatal); other
+never loaded (a map loaded as an asset stays resident, and opening it later is fatal unless the editor releases it first; see the vibeue skill pack, "A map loaded as an asset"); other
 assets outside the PIE world are found first and loaded only when they are not maps. Integers are
 range-checked against the parameter's size (`int8`, `uint16`, `int32`, ...; `uint64` caps at 2^63-1),
 numbers given as strings must be whole numbers (`"12abc"` is refused), and enum integers or names must
@@ -368,7 +368,8 @@ print(unreal.InputService.inject_key("SpaceBar"))
 ```
 
 A Python call blocks the game thread, so PIE does not tick while it runs: inject in one call and
-read the game state in a LATER call, two or more frames on. While a hold is active the editor stays
+read the game state in a LATER call, two or more frames on, or in the same call after a top-level
+`await asyncio.sleep(...)`, which lets the editor tick. While a hold is active the editor stays
 off its background frame rate, so an unfocused editor does not starve the hold. The action calls
 take `pie_instance` to pick a PIE world: -1, the default, is the first PIE world with a local player
 (the lowest instance number — the listen server's window, or client 1 under a dedicated server), and

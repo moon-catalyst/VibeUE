@@ -202,7 +202,8 @@ exec(open(r"C:/scripts/build.py").read())
 content AND world package headlessly (issue #433: this avoids the modal save dialog that would hang
 the call). Every reply reports what actually happened: `auto_save` (true only when the sweep really
 ran), `auto_save_note` (empty when it ran, otherwise `opted_out`, `previous_run_crashed`,
-`editor_unavailable`, `pie_active`, or `save_failed`) and `saved_packages` (the package names it
+`editor_unavailable`, `pie_active`, `save_failed`, or `disabled_by_setting` when the "Disable Python
+Auto-Save" editor preference is on) and `saved_packages` (the package names it
 wrote). `auto_save` is the OUTCOME, not an echo of your argument -- so `auto_save: true,
 saved_packages: []` means "swept, nothing was dirty", never "skipped". Pass `auto_save=false` to run
 the script WITHOUT that sweep -- use it when you do not want in-flight editor edits flushed to disk,
@@ -219,49 +220,60 @@ and the next `auto_save=true` call would save it. To read the dirty set mid-scri
 list: a never-saved map appears as `/Temp/Untitled_N`, and a dirty unsaved map's MapBuildData package
 can be marked dirty by the enumeration itself. Both lists are empty after a crashed (SEH) run.
 
-## Never leave a map loaded - it crashes the editor on the next level change
+## A map loaded as an asset stays in memory: release it before you open it
 
-Opening a map as an **asset** keeps it resident:
+Opening a map as an **asset** keeps it in memory:
 
 ```python
 w = unreal.load_asset("/Game/Maps/Foo")          # loads and KEEPS Foo
 unreal.EditorAssetLibrary.load_asset("/Game/Maps/Foo")
-unreal.find_object(None, "/Game/Maps/Foo.Foo")
+unreal.find_object(None, "/Game/Maps/Foo.Foo")   # loads nothing, but the variable keeps a loaded Foo alive
 ```
 
-The engine checks on every level load that no other map package is still alive. That check is a
-**fatal, not a warning** - the editor dies with `World Memory Leaks` (`EditorServer.cpp`) and
-`Old level package /Game/Maps/Foo not cleaned up by garbage collection`. The crash lands on whoever
-calls `load_level` next, which may be minutes later and a different tool entirely, and the message
-names neither the script nor the map that caused it.
+A map package loads its world with `RF_Standalone`, so garbage collection keeps it with nothing
+referencing it, and a top-level variable in `execute_python_code` persists across calls and keeps
+alive whatever it holds (the world, its package, an actor in it). **Opening that map later is a
+fatal, not a warning**: the editor dies with `World Memory Leaks` (`EditorServer.cpp`) and `Old level
+package /Game/Maps/Foo not cleaned up by garbage collection`, on whoever opens it, maybe minutes later,
+and the message names neither the script nor the tool that caused it. A load of a different map
+unloads such a leftover itself; a leftover world that is not Inactive fails the engine's world leak
+check at any load (`CheckForWorldGCLeaks`; a Save-As and Level Instances also leave maps behind, with
+types not measured).
 
-`execute_python_code` reports this in every reply so the warning arrives with its cause:
+`execute_python_code` reports such worlds in every reply (not a map's package left without its world),
+so the warning arrives with its cause:
 
 ```json
 "resident_maps": ["/Game/Maps/Foo.Foo"]
 ```
 
-**Non-empty `resident_maps` means the next level load will crash the editor.**
+**In an editor that releases them** (`unreal.PythonTools.host_releases_resident_maps()` is true: the
+host project sets the console variable `VibeUE.HostReleasesResidentMaps`, and the `RESIDENT_MAPS` log
+line says so): every level load through LoadMap
+(`load_level`, `load_map`, File > Open, the Content Browser) releases them first. The variables that
+held them then raise "ObjectInstance is null!". The host refuses the load, and says why in its log,
+when one has unsaved changes it would lose or something outside Python holds one it must release.
+Change level with `unreal.get_editor_subsystem(unreal.LevelEditorSubsystem).load_level(path)`, or
+`vibeue.safe_load_level(path)`, which then checks only that the target exists. A raw `MAP LOAD`
+console command skips the release.
 
-There is no reliable in-process cure. A map package loads with `RF_Standalone`, and **neither
-`unreal.SystemLibrary.collect_garbage()` nor `EditorLoadingAndSavingUtils.unload_packages()`
-releases it** - both were tried against a live editor and the world stayed resident. Once a map is
-stranded, **restart the editor** (`BuildAndLaunchGame.ps1`) before changing levels.
+**In an editor that does not:** `EditorLoadingAndSavingUtils.unload_packages([unreal.find_package(path)])`
+releases the map once nothing holds it (measured in a UE 5.8 host, plain and World Partition maps):
+delete the Python variables that hold it first (`vibeue.python_globals_holding(path)` and
+`vibeue.release_globals(names)` find and drop the direct ones; `collect_garbage()` alone does not
+release it). Change level with `vibeue.safe_load_level(path)`: it reads
+`unreal.PythonTools.get_resident_maps()` (the `resident_maps` list minus streaming sublevels of the
+open level) and raises `vibeue.LevelLoadRefused`, loading nothing, while any map other than the open
+level is resident, when the target itself is resident (unless `allow_resident_target=True`), or when
+the registry has no map at that path; otherwise it calls
+`unreal.get_editor_subsystem(unreal.LevelEditorSubsystem).load_level(path)` and returns its bool.
 
-So treat this as prevention, not repair:
+Either way, to read a map's **metadata**, use the asset registry - it loads nothing:
 
-- To read a map's **metadata**, use the asset registry - it loads nothing:
-  ```python
-  ar = unreal.AssetRegistryHelpers.get_asset_registry()
-  maps = ar.get_assets_by_path("/Game/Maps", recursive=True)
-  ```
-- To **change level**, use `vibeue.safe_load_level(path)`: it reads
-  `unreal.PythonTools.get_resident_maps()` (the `resident_maps` list minus streaming sublevels of the
-  open level) and raises
-  `vibeue.LevelLoadRefused`, loading nothing, while any map other than the open level is resident, when
-  the target itself is resident (unless `allow_resident_target=True`), or when the registry has no map
-  at that path; otherwise it calls `unreal.get_editor_subsystem(unreal.LevelEditorSubsystem).load_level(path)`
-  and returns its bool. Never `load_asset` a map to "look at it".
+```python
+ar = unreal.AssetRegistryHelpers.get_asset_registry()
+maps = ar.get_assets_by_path("/Game/Maps", recursive=True)
+```
 
 The open level is never reported - only stragglers.
 
@@ -300,6 +312,32 @@ Performance/Insights tracing is the one net-new VibeUE service â€” `unreal.
 the `profiling` skill) â€” because Unreal 5.8 ships no performance toolset.
 
 
+## Waiting inside one call: top-level await
+
+A script with a top-level `await` keeps the editor ticking at each await, and the reply arrives when
+the script ends, with everything it printed. Scripts without one run as they always have.
+
+```python
+import asyncio, unreal, vibeue
+
+await asyncio.sleep(0)    # one editor frame
+await asyncio.sleep(2.0)  # two seconds of wall time, with the editor running
+# An async engine tool, finished in this one call (no exec_tool_async + collect_tool_result):
+image = await vibeue.exec_tool_await("EditorToolset.EditorAppToolset", "CaptureAssetImage", {...})
+```
+
+- Other calls and the user can change the editor while a script is paused: re-fetch what you need
+  after each await. Do not keep level objects in variables across an await; a level change with one
+  still held can crash the editor.
+- A paused script does not advance during garbage collection, a save, a slow task or a modal dialog.
+- Over MCP only. A client's `notifications/cancelled` raises CancelledError at the current await.
+  At most 8 scripts can be paused at once; past that the call answers `BUSY`.
+- While any script is paused, other calls skip the auto-save sweep (`auto_save_note`:
+  `await_run_in_progress`), and their `dirtied_packages` can include what the paused script changed.
+
+`fresh_namespace=true` (with or without await) runs a script in a namespace dropped when it ends,
+instead of the globals every call shares, so a top-level variable cannot keep a level alive.
+
 ## Gate and audit helpers in `vibeue`
 
 `import vibeue` also carries the helpers that gate harnesses used to hand-roll. Each has a docstring
@@ -309,7 +347,8 @@ with an example (`help(vibeue.wait_for)`).
 import unreal, vibeue
 
 # Waits never block: the editor does not tick inside a call, and time.sleep() on the game thread
-# freezes every PIE net driver. Start the wait in one call, read it in a later one (or chain .then).
+# freezes every PIE net driver. Start the wait in one call, read it in a later one (or chain .then),
+# or use top-level await (below) to wait inside one call.
 w = vibeue.wait_for(lambda: some_condition(), timeout_s=10, description="seated")
 vibeue.wait_for_players(3, timeout_s=20).then(lambda w: print("players", w.ok, w.result))
 # ... next call:
